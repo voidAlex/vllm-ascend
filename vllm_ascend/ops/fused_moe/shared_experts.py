@@ -100,6 +100,13 @@ def shared_expert_gate_add_can_shard(mode: SharedExpertParallelMode, routed_is_r
     return mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY and routed_is_reduced
 
 
+def shared_expert_gate_add_can_tp_partial(
+    mode: SharedExpertParallelMode, tp_size: int, routed_is_reduced: bool
+) -> bool:
+    """TP-partial shared/routed outputs may add locally before the final all-reduce."""
+    return mode is SharedExpertParallelMode.TENSOR_PARALLEL and tp_size > 1 and not routed_is_reduced
+
+
 def validate_shared_gate_add_shard_layout(
     original_rows: int, pad_rows: int, tp_size: int, rank: int, shared_rows: int, routed_rows: int
 ) -> None:
@@ -1547,6 +1554,9 @@ class AscendSharedExperts:
             if not (
                 shared_expert_gate_add_is_local(mode, self.moe_config.tp_group.world_size)
                 or shared_expert_gate_add_can_shard(mode, routed_output_is_reduced)
+                or shared_expert_gate_add_can_tp_partial(
+                    mode, self.moe_config.tp_group.world_size, routed_output_is_reduced
+                )
             ):
                 raise ValueError("Gate/add fusion requires complete token-local shared experts")
             if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:

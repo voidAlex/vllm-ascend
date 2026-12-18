@@ -18,12 +18,13 @@ def shared_expert_gate_add(
     routed: torch.Tensor,
     routed_row_offset: int | None = None,
 ) -> torch.Tensor:
-    """Fuse gating and addition of an already-reduced routed output.
+    """Fuse gating and addition of a routed output.
 
     Omit the offset for matching local matrices. An explicit nonnegative offset
     selects a contiguous token shard; routed rows past its end are padding and
-    must be discarded by the caller after gathering. TP-partial outputs are
-    never valid inputs.
+    must be discarded by the caller after gathering. TP-partial shared and
+    routed outputs may also be joined locally because the gating scalar is
+    replicated and the caller applies one all-reduce to the combined sum.
     """
     routed_row_offset = _validate_inputs(shared, gate, routed, routed_row_offset)
     output = torch.empty(shared.shape, dtype=shared.dtype, device=shared.device)

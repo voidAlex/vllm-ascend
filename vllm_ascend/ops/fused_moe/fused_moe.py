@@ -16,6 +16,7 @@
 #
 from __future__ import annotations
 
+import os
 import weakref
 
 import torch
@@ -51,6 +52,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     PreparedSharedExpertExecution,
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
+    shared_expert_gate_add_can_tp_partial,
     shared_expert_gate_add_is_local,
 )
 from vllm_ascend.utils import super_kernel_scope
@@ -507,19 +509,30 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     @property
     def _shared_gate_add_enabled(self) -> bool:
         shared = getattr(self, "ascend_shared_experts", None)
-        return (
-            shared is not None
-            and not self._megamoe_shared_expert_fused
-            and self._plain_tail_add
-            and (
-                shared_expert_gate_add_is_local(
-                    shared.parallel_mode(), getattr(getattr(self.moe_config, "tp_group", None), "world_size", 0)
-                )
-                or (
-                    shared.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
-                    and get_ascend_device_type() is AscendDeviceType.A5
-                )
+        if shared is None or self._megamoe_shared_expert_fused or not self._plain_tail_add:
+            return False
+        mode = shared.parallel_mode()
+        tp_size = getattr(getattr(self.moe_config, "tp_group", None), "world_size", 0)
+        tp_partial_env = os.environ.get("VLLM_ASCEND_SHARED_GATE_ADD_TP_PARTIAL", "0").strip().lower()
+        tp_partial_enabled = (
+            shared_expert_gate_add_can_tp_partial(mode, tp_size, False)
+            and tp_partial_env in ("1", "true", "yes")
+            and getattr(self.moe_config, "ep_size", 1) == 1
+            and getattr(self.moe_config, "dp_size", 1) == 1
+            and not getattr(self.moe_config, "is_sequence_parallel", False)
+            and getattr(self, "routed_input_transform", None) is None
+            and getattr(getattr(shared.layer, "down_proj", None), "reduce_results", None) is False
+        )
+        gate_add_target = (
+            shared_expert_gate_add_is_local(mode, tp_size)
+            or tp_partial_enabled
+            or (
+                mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+                and get_ascend_device_type() is AscendDeviceType.A5
             )
+        )
+        return (
+            gate_add_target
             and getattr(shared.layer, "expert_gate", None) is not None
             and self.routed_scaling_factor == 1
             and self.routed_output_transform is None
