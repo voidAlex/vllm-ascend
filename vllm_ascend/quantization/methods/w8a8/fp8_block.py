@@ -354,6 +354,80 @@ class AscendFp8BlockLinearMethod(_BlockWiseFp8LinearScheme):
         return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
 
 
+@register_scheme(FP8_METHOD, "skipped_linear")
+class AscendFp8SkippedLinearMXFP8Method(AscendLinearScheme):
+    """Load a BF16 linear, then quantize it to MXFP8 after weight loading.
+
+    Official block-FP8 checkpoints list some linears in ``modules_to_not_convert``
+    and store them in the model dtype. This opt-in scheme keeps the BF16 weight
+    loading path, then reuses the MXFP8 linear method so the loaded matrix runs
+    on the same W8A8_MXFP path as a checkpoint that quantized it. Shapes that
+    violate the MXFP8 or matmul alignment constraints stay BF16.
+    """
+
+    quant_type: QuantType = QuantType.W8A8MXFP
+    _ALIGNMENT = 32
+
+    def __init__(self):
+        self.mxfp8_method = AscendW8A8MXFP8DynamicLinearMethod()
+        self.use_mxfp8 = True
+
+    def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
+        return {"weight": torch.empty(output_size, input_size, dtype=params_dtype)}
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight = layer.weight.data
+        if weight.dim() != 2:
+            raise ValueError(
+                f"Online MXFP8 skipped-linear quantization expects a 2D weight, got shape {tuple(weight.shape)}."
+            )
+        out_features, in_features = weight.shape
+        group_size = self.mxfp8_method.group_size
+        if in_features % group_size != 0 or out_features % self._ALIGNMENT != 0:
+            logger.warning_once(
+                "Keeping %s in %s: shape (%d, %d) is not aligned to MXFP8 group_size=%d and output alignment %d.",
+                getattr(layer, "prefix", "a skipped linear layer"),
+                weight.dtype,
+                out_features,
+                in_features,
+                group_size,
+                self._ALIGNMENT,
+            )
+            self.use_mxfp8 = False
+            # Reuse the unquantized layout/processing so conv1d and scalar
+            # compatibility weights keep their special layouts.
+            from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+
+            AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
+            return
+
+        quantized, mx_scale = _mx_quantize(weight.contiguous(), self.mxfp8_method.dynamic_mx_quant_scale_alg)
+        mx_scale = mx_scale.view(torch.uint8).reshape(out_features, -1)
+        replace_parameter(layer, "weight", quantized)
+        replace_parameter(layer, "weight_scale", mx_scale)
+        self.mxfp8_method.process_weights_after_loading(layer)
+
+    def prepare_input_for_overlap(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+    ) -> PreparedLinearInput | None:
+        if not self.use_mxfp8:
+            return None
+        return self.mxfp8_method.prepare_input_for_overlap(layer, x)
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | PreparedLinearInput,
+        bias: torch.Tensor | None = None,
+        tp_rank: int | None = 0,
+    ) -> torch.Tensor:
+        if self.use_mxfp8:
+            return self.mxfp8_method.apply(layer, x, bias, tp_rank)
+        return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
+
+
 class _BlockWiseFp8MoEScheme(AscendMoEScheme):
     """Expert parameter shapes of a block-wise FP8 checkpoint, shared by both ``fp8_mode`` schemes.
 

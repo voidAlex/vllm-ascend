@@ -11,6 +11,7 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 from vllm.models.deepseek_v4 import DeepseekV4FP8Config
 
+import vllm_ascend.envs as envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.utils import FP8_METHOD, NATIVE_FP8_METHOD
@@ -19,6 +20,32 @@ from ..methods import get_scheme_class
 from ..utils import is_fused_moe_layer
 
 QUANTIZATION_SCHEME_MAP_TYPE = dict[str, dict[str, QuantizationArgs] | None]
+
+
+def _should_quantize_skipped_linear(prefix: str) -> bool:
+    """Return whether an env-selected skipped linear should be MXFP8-quantized."""
+    # GDN conv1d is a ColumnParallelLinear over the kernel width and is consumed
+    # as a 3D conv weight; quantizing or re-laying it out would break it. The
+    # attention backend likewise absorbs kv_b_proj as a dense matrix.
+    if prefix.endswith(".conv1d") or prefix.endswith("kv_b_proj"):
+        return False
+    raw = envs.VLLM_ASCEND_FP8_SKIPPED_LINEAR_MXFP8
+    if not raw or not raw.strip():
+        return False
+    includes: list[str] = []
+    excludes: list[str] = []
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if entry.startswith("!"):
+            if len(entry) > 1:
+                excludes.append(entry[1:])
+        else:
+            includes.append(entry)
+    if not includes or any(pattern in prefix for pattern in excludes):
+        return False
+    return any(pattern in prefix for pattern in includes)
 
 
 def _require_fp8_weight_matmul() -> None:
@@ -165,6 +192,15 @@ class AscendFp8Config(Fp8Config):
 
         if self._is_layer_skipped(prefix):
             if is_linear:
+                if _should_quantize_skipped_linear(prefix):
+                    self._verify_block_quantization()
+                    logger.info_once(
+                        "Opt-in MXFP8 quantization enabled for skipped BF16 linears matching %s.",
+                        envs.VLLM_ASCEND_FP8_SKIPPED_LINEAR_MXFP8,
+                    )
+                    scheme_class = get_scheme_class(FP8_METHOD, "skipped_linear")
+                    assert scheme_class is not None, f"No scheme registered for {FP8_METHOD}/skipped_linear"
+                    return AscendLinearMethod(scheme_class())
                 return AscendUnquantizedLinearMethod()
             return AscendUnquantizedFusedMoEMethod(layer.moe_config)
 

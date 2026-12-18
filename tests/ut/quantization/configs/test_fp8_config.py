@@ -1,3 +1,4 @@
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,7 +15,7 @@ from vllm_ascend.quantization.configs.fp8_config import (
     AscendFp8Config,
     _use_native_fp8,
 )
-from vllm_ascend.utils import NATIVE_FP8_METHOD
+from vllm_ascend.utils import FP8_METHOD, NATIVE_FP8_METHOD
 
 
 class TestAscendDeepseekV4FP8Config(TestBase):
@@ -123,6 +124,93 @@ class TestAscendFp8Config(TestBase):
         config = self.build_config(ignored_layers=["visual.merger.linear_fc1"])
         method = config.get_quant_method(MagicMock(spec=LinearBase), "visual.merger.linear_fc1")
         self.assertIsInstance(method, AscendUnquantizedLinearMethod)
+
+    def test_env_selected_skipped_linear_uses_mxfp8_scheme(self):
+        prefix = "model.language_model.layers.0.mlp.shared_expert.down_proj"
+        config = self.build_config(ignored_layers=[prefix])
+        scheme_class = MagicMock()
+        with (
+            patch.dict(os.environ, {"VLLM_ASCEND_FP8_SKIPPED_LINEAR_MXFP8": "shared_expert."}),
+            patch(
+                "vllm_ascend.quantization.configs.fp8_config.get_scheme_class",
+                return_value=scheme_class,
+            ) as mock_get_scheme,
+            patch(
+                "vllm_ascend.quantization.method_adapters.AscendLinearMethod",
+                return_value="mxfp8-skipped",
+            ) as mock_linear,
+        ):
+            method = config.get_quant_method(MagicMock(spec=LinearBase), prefix)
+
+        self.assertEqual(method, "mxfp8-skipped")
+        mock_get_scheme.assert_called_once_with(FP8_METHOD, "skipped_linear")
+        scheme_class.assert_called_once_with()
+        mock_linear.assert_called_once_with(scheme_class.return_value)
+
+    def test_env_selection_honors_exclusions_and_skips_conv1d(self):
+        shared_prefix = "mtp.layers.0.mlp.shared_expert.down_proj"
+        conv_prefix = "model.language_model.layers.0.linear_attn.conv1d"
+        kv_b_prefix = "model.layers.0.self_attn.kv_b_proj"
+        config = self.build_config(ignored_layers=[shared_prefix, conv_prefix, kv_b_prefix])
+
+        with (
+            patch.dict(
+                os.environ,
+                {"VLLM_ASCEND_FP8_SKIPPED_LINEAR_MXFP8": "shared_expert.,linear_attn.,kv_b_proj,!mtp."},
+            ),
+            patch(
+                "vllm_ascend.quantization.configs.fp8_config.get_scheme_class",
+                return_value=MagicMock(),
+            ) as mock_get_scheme,
+        ):
+            self.assertIsInstance(
+                config.get_quant_method(MagicMock(spec=LinearBase), shared_prefix),
+                AscendUnquantizedLinearMethod,
+            )
+            self.assertIsInstance(
+                config.get_quant_method(MagicMock(spec=LinearBase), conv_prefix),
+                AscendUnquantizedLinearMethod,
+            )
+            self.assertIsInstance(
+                config.get_quant_method(MagicMock(spec=LinearBase), kv_b_prefix),
+                AscendUnquantizedLinearMethod,
+            )
+
+        mock_get_scheme.assert_not_called()
+
+    def test_env_selection_does_not_quantize_unskipped_layers(self):
+        prefix = "model.layers.0.mlp.shared_expert.down_proj"
+        config = self.build_config(ignored_layers=[])
+        scheme_class = MagicMock()
+        with (
+            patch.dict(os.environ, {"VLLM_ASCEND_FP8_SKIPPED_LINEAR_MXFP8": "shared_expert."}),
+            patch(
+                "vllm_ascend.quantization.configs.fp8_config.get_scheme_class",
+                return_value=scheme_class,
+            ) as mock_get_scheme,
+            patch(
+                "vllm_ascend.quantization.method_adapters.AscendLinearMethod",
+                return_value="block-fp8",
+            ),
+        ):
+            method = config.get_quant_method(MagicMock(spec=LinearBase), prefix)
+
+        self.assertEqual(method, "block-fp8")
+        mock_get_scheme.assert_called_once_with(FP8_METHOD, "linear")
+        scheme_class.assert_called_once_with((128, 128))
+
+    def test_blank_env_keeps_skipped_linear_unquantized(self):
+        prefix = "model.language_model.layers.0.mlp.shared_expert.down_proj"
+        config = self.build_config(ignored_layers=[prefix])
+
+        with (
+            patch.dict(os.environ, {"VLLM_ASCEND_FP8_SKIPPED_LINEAR_MXFP8": " "}),
+            patch("vllm_ascend.quantization.configs.fp8_config.get_scheme_class") as mock_get_scheme,
+        ):
+            method = config.get_quant_method(MagicMock(spec=LinearBase), prefix)
+
+        self.assertIsInstance(method, AscendUnquantizedLinearMethod)
+        mock_get_scheme.assert_not_called()
 
     def test_official_visual_layer_name_is_skipped(self):
         # Qwen/Qwen3.8-27B-FP8 stores exact names, not globs such as visual.merger.*.

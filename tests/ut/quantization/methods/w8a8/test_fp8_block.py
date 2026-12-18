@@ -30,6 +30,7 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import (
     AscendFp8BlockFusedMoEMethod,
     AscendFp8BlockLinearMethod,
+    AscendFp8SkippedLinearMXFP8Method,
     AscendNativeFp8BlockFusedMoEMethod,
     AscendNativeFp8BlockLinearMethod,
     _swap_block_axes,
@@ -360,6 +361,85 @@ class TestAscendFp8BlockLinearMethod(TestBase):
         self.assertIs(layer.weight_scale, orig_scale)
         self.assertEqual(layer.weight_scale.data_ptr(), orig_scale_ptr)
         self.assertTrue(torch.equal(layer.weight_scale.data, torch.full((8, num_groups), 2, dtype=torch.uint8)))
+
+
+class TestAscendFp8SkippedLinearMXFP8Method(TestBase):
+    def build_scheme(self):
+        with (
+            patch(f"{MODULE}.get_current_vllm_config", return_value=create_mock_vllm_config()),
+            patch(f"{MODULE}.AscendW8A8MXFP8DynamicLinearMethod") as mock_mxfp8,
+        ):
+            mock_mxfp8.return_value.dynamic_mx_quant_scale_alg = 0
+            mock_mxfp8.return_value.group_size = MX_GROUP_SIZE
+            scheme = AscendFp8SkippedLinearMXFP8Method()
+        return scheme
+
+    def test_get_weight_keeps_model_dtype(self):
+        scheme = self.build_scheme()
+        params = scheme.get_weight(2560, 640, torch.bfloat16)
+        self.assertEqual(set(params), {"weight"})
+        self.assertEqual(params["weight"].shape, (640, 2560))
+        self.assertEqual(params["weight"].dtype, torch.bfloat16)
+
+    def test_quantizes_loaded_bf16_weight_to_mxfp8(self):
+        scheme = self.build_scheme()
+        layer = nn.Module()
+        layer.prefix = "model.language_model.layers.0.mlp.shared_expert.down_proj"
+        layer.weight = nn.Parameter(torch.randn(64, 96, dtype=torch.bfloat16), requires_grad=False)
+        loader = object()
+        layer.weight.weight_loader = loader
+        orig_weight = layer.weight
+        quantized = torch.zeros(64, 96).to(torch.float8_e4m3fn)
+        scale = torch.zeros(64, 3, dtype=torch.uint8)
+
+        with patch(f"{MODULE}._mx_quantize", return_value=(quantized, scale)) as mock_quantize:
+            scheme.process_weights_after_loading(layer)
+
+        mock_quantize.assert_called_once()
+        self.assertIs(layer.weight, orig_weight)
+        self.assertIs(layer.weight.weight_loader, loader)
+        self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
+        self.assertEqual(layer.weight_scale.shape, (64, 3))
+        self.assertEqual(layer.weight_scale.dtype, torch.uint8)
+        self.assertEqual(set(kernel_parameters(layer)), {"weight", "weight_scale"})
+        self.assertTrue(scheme.use_mxfp8)
+        scheme.mxfp8_method.process_weights_after_loading.assert_called_once_with(layer)
+
+    def test_falls_back_to_unquantized_when_shape_is_unaligned(self):
+        scheme = self.build_scheme()
+        layer = nn.Module()
+        layer.prefix = "model.language_model.layers.0.mlp.shared_expert.down_proj"
+        layer.weight = nn.Parameter(torch.randn(64, 48, dtype=torch.bfloat16), requires_grad=False)
+
+        with (
+            patch(f"{MODULE}._mx_quantize") as mock_quantize,
+            patch("vllm_ascend.ops.linear.AscendUnquantizedLinearMethod") as mock_unquantized,
+        ):
+            scheme.process_weights_after_loading(layer)
+
+        mock_quantize.assert_not_called()
+        self.assertFalse(scheme.use_mxfp8)
+        self.assertEqual(layer.weight.dtype, torch.bfloat16)
+        self.assertFalse(hasattr(layer, "weight_scale"))
+        mock_unquantized.return_value.process_weights_after_loading.assert_called_once_with(layer)
+
+    def test_apply_and_overlap_follow_the_active_method(self):
+        scheme = self.build_scheme()
+        scheme.mxfp8_method.apply.return_value = "mxfp8"
+        scheme.mxfp8_method.prepare_input_for_overlap.return_value = "prepared"
+        layer = nn.Module()
+        layer.weight = nn.Parameter(torch.randn(4, 8), requires_grad=False)
+        x = torch.randn(2, 8)
+
+        self.assertEqual(scheme.apply(layer, x, None, 0), "mxfp8")
+        scheme.mxfp8_method.apply.assert_called_once_with(layer, x, None, 0)
+        self.assertEqual(scheme.prepare_input_for_overlap(layer, x), "prepared")
+
+        scheme.use_mxfp8 = False
+        self.assertIsNone(scheme.prepare_input_for_overlap(layer, x))
+        with patch("torch.ops.vllm.unquantized_gemm", return_value="gemm") as mock_gemm:
+            self.assertEqual(scheme.apply(layer, x), "gemm")
+        mock_gemm.assert_called_once_with(x, layer.weight, None)
 
 
 class TestAscendFp8BlockFusedMoEMethod(TestBase):

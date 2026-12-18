@@ -90,6 +90,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Opt in to load-time MXFP8 quantization of linears that an official
+    # block-FP8 checkpoint keeps BF16 in `modules_to_not_convert`. Value is a
+    # comma-separated list of case-sensitive module-prefix substrings; entries
+    # starting with "!" exclude matching prefixes. Empty disables (default).
+    "VLLM_ASCEND_FP8_SKIPPED_LINEAR_MXFP8": lambda: os.getenv("VLLM_ASCEND_FP8_SKIPPED_LINEAR_MXFP8", ""),
 }
 
 # end-env-vars-definition
