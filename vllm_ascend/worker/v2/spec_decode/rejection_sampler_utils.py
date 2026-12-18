@@ -18,7 +18,8 @@
 # This file is a part of the vllm-ascend project.
 
 
-from typing import TYPE_CHECKING
+import os
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -48,6 +49,30 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 _ENTROPY_EPSILON = 1e-10
+_PERSISTENT_BUFFERS_DISABLED = os.environ.get(
+    "VLLM_ASCEND_DISABLE_REJECTION_PERSISTENT_BUFFERS", "0"
+).lower() in ("1", "true", "yes")
+
+# Internal scratch buffers reused across calls on the model-runner stream.
+# Returned sampled/num_sampled tensors are never cached because callers may
+# still consume them asynchronously.
+_SCRATCH_BUFFERS: dict[tuple[Any, ...], torch.Tensor] = {}
+
+
+def _get_scratch_buffer(
+    name: str,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    if _PERSISTENT_BUFFERS_DISABLED:
+        return torch.empty(shape, dtype=dtype, device=device)
+    key = (name, shape, dtype, device)
+    buffer = _SCRATCH_BUFFERS.get(key)
+    if buffer is None:
+        buffer = torch.empty(shape, dtype=dtype, device=device)
+        _SCRATCH_BUFFERS[key] = buffer
+    return buffer
 
 
 @triton.jit
@@ -454,11 +479,28 @@ def rejection_sample(
     VOCAB_BLOCK_SIZE = 8192
     vocab_num_blocks = triton.cdiv(vocab_size, VOCAB_BLOCK_SIZE)
     padded_vocab_num_blocks = triton.next_power_of_2(vocab_num_blocks)
-    target_local_argmax = target_logits.new_empty(num_logits, vocab_num_blocks, dtype=torch.int64)
-    target_local_max = target_logits.new_empty(num_logits, vocab_num_blocks, dtype=torch.float32)
-    target_local_sumexp = target_logits.new_empty(num_logits, vocab_num_blocks, dtype=torch.float32)
-    draft_local_max = target_logits.new_empty(num_logits, vocab_num_blocks, dtype=torch.float32)
-    draft_local_sumexp = target_logits.new_empty(num_logits, vocab_num_blocks, dtype=torch.float32)
+    blocks_shape = (num_logits, vocab_num_blocks)
+    target_local_argmax = _get_scratch_buffer(
+        "target_local_argmax", blocks_shape, torch.int64, target_logits.device
+    )
+    target_local_max = _get_scratch_buffer(
+        "target_local_max", blocks_shape, torch.float32, target_logits.device
+    )
+    target_local_sumexp = _get_scratch_buffer(
+        "target_local_sumexp", blocks_shape, torch.float32, target_logits.device
+    )
+    if has_draft_logits:
+        draft_local_max = _get_scratch_buffer(
+            "draft_local_max", blocks_shape, torch.float32, target_logits.device
+        )
+        draft_local_sumexp = _get_scratch_buffer(
+            "draft_local_sumexp", blocks_shape, torch.float32, target_logits.device
+        )
+    else:
+        # Draft stats are dead code when HAS_DRAFT_LOGITS is false; reuse the
+        # target buffers instead of allocating two unused scratch tensors.
+        draft_local_max = target_local_max
+        draft_local_sumexp = target_local_sumexp
     _compute_block_stats_kernel[(num_logits, vocab_num_blocks)](
         target_local_argmax,
         target_local_argmax.stride(0),
@@ -493,7 +535,9 @@ def rejection_sample(
     entropy_partials = None
     # With alpha=0 the threshold is constant; no vocabulary scan is needed.
     if use_entropy_verify and posterior_alpha > 0:
-        entropy_partials = torch.empty_like(target_local_sumexp)
+        entropy_partials = _get_scratch_buffer(
+            "entropy_partials", blocks_shape, torch.float32, target_logits.device
+        )
         _entropy_partials_kernel[(num_logits, vocab_num_blocks)](
             target_logits,
             target_logits.stride(0),
@@ -584,8 +628,12 @@ def rejection_sample(
     # the step.
     sampled = draft_sampled.new_empty(num_reqs, num_speculative_steps + 1, dtype=torch.int64)
     num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
-    target_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
-    draft_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
+    target_rejected_logsumexp = _get_scratch_buffer(
+        "target_rejected_logsumexp", (num_reqs,), torch.float32, target_logits.device
+    )
+    draft_rejected_logsumexp = _get_scratch_buffer(
+        "draft_rejected_logsumexp", (num_reqs,), torch.float32, target_logits.device
+    )
     _probabilistic_rejection_kernel[(num_reqs,)](
         sampled,
         sampled.stride(0),

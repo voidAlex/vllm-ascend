@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import os
+from typing import Any
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -11,6 +14,26 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 from vllm_ascend.utils import vllm_version_is
 
 _RESAMPLE_BLOCK_SIZE = 1024
+_PERSISTENT_BUFFERS_DISABLED = os.environ.get(
+    "VLLM_ASCEND_DISABLE_REJECTION_PERSISTENT_BUFFERS", "0"
+).lower() in ("1", "true", "yes")
+_SCRATCH_BUFFERS: dict[tuple[Any, ...], torch.Tensor] = {}
+
+
+def _get_scratch_buffer(
+    name: str,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    if _PERSISTENT_BUFFERS_DISABLED:
+        return torch.empty(shape, dtype=dtype, device=device)
+    key = (name, shape, dtype, device)
+    buffer = _SCRATCH_BUFFERS.get(key)
+    if buffer is None:
+        buffer = torch.empty(shape, dtype=dtype, device=device)
+        _SCRATCH_BUFFERS[key] = buffer
+    return buffer
 
 
 def _get_vectorcore_num() -> int:
@@ -452,9 +475,16 @@ def resample(
         draft_logits = target_logits.new_empty(1, 1, 1)
 
     num_blocks = triton.cdiv(vocab_size, _RESAMPLE_BLOCK_SIZE)
-    local_argmax = torch.empty((num_reqs, num_blocks), dtype=torch.int64, device=target_logits.device)
-    local_max = torch.empty((num_reqs, num_blocks), dtype=torch.float32, device=target_logits.device)
-    local_mass = torch.empty((num_reqs, num_blocks), dtype=torch.float32, device=target_logits.device)
+    local_shape = (num_reqs, num_blocks)
+    local_argmax = _get_scratch_buffer(
+        "resample_local_argmax", local_shape, torch.int64, target_logits.device
+    )
+    local_max = _get_scratch_buffer(
+        "resample_local_max", local_shape, torch.float32, target_logits.device
+    )
+    local_mass = _get_scratch_buffer(
+        "resample_local_mass", local_shape, torch.float32, target_logits.device
+    )
     num_workers = min(_get_vectorcore_num(), num_reqs * num_blocks)
 
     _resample_kernel[(num_workers,)](
